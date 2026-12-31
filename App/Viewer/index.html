@@ -1,0 +1,40 @@
+<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+body{margin:0;font:15px system-ui;background:radial-gradient(#fff,#d8eee7);color:#0c3837}
+canvas{width:100%;height:calc(100vh - 60px);display:block;touch-action:none}
+div{display:flex;gap:10px;align-items:center;padding:6px 12px;direction:ltr}
+button{border:0;background:#103335;color:white;padding:10px;border-radius:13px;min-width:58px;font:inherit}
+input{flex:1;min-width:0;accent-color:#157765}span{position:absolute;top:7px;right:12px;pointer-events:none}
+</style><canvas></canvas><span>تحميل الحركة…</span><div><button>إيقاف</button><input type="range" min="0" value="0" aria-label="الحركة"><button>1×</button></div>
+<script>window.blocks=[]</script>
+<script src="part0.js"></script>
+<script src="part1.js"></script>
+<script src="part2.js"></script>
+<script src="part3.js"></script>
+<script src="part4.js"></script>
+<script src="part5.js"></script>
+<script src="part6.js"></script>
+<script src="part7.js"></script>
+<script src="part8.js"></script>
+<script src="part9.js"></script>
+<script src="assets.js"></script><script src="view.js"></script><script>
+let msg=document.querySelector('span'),range=document.querySelector('input'),[play,speed]=document.querySelectorAll('button'),p
+async function boot(){
+ let item=(await (await fetch('catalog.json')).json())[Number(location.hash.slice(1))]
+ for(let mode of ['Player','Lite']){
+ try{
+ let c=document.createElement('canvas');document.querySelector('canvas').replaceWith(c)
+ p=new Models[mode](c,{data:'.',onFrame:f=>range.value=f})
+ await p.load(item.id,'male',item.muscles.map(m=>m.share))
+ msg.textContent=mode==='Lite'?'عرض مبسط بدون معدات':'اسحب للتدوير'
+ range.max=p.frames-1;p.play()
+ play.onclick=()=>{p.playing?p.pause():p.play();play.textContent=p.playing?'إيقاف':'تشغيل'}
+ range.oninput=()=>{p.pause();play.textContent='تشغيل';p.seek(+range.value)}
+ speed.onclick=()=>{p.speed=p.speed===1?0.5:p.speed===0.5?0.25:1;speed.textContent=p.speed+'×'}
+ return
+ }catch(e){p?.dispose();p=null}
+ }
+ throw Error()
+}
+boot().catch(()=>msg.textContent='تعذر عرض الحركة')
+</script></html>
