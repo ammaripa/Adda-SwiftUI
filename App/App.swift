@@ -2,6 +2,7 @@ import SwiftUI
 import WebKit
 import Charts
 import UniformTypeIdentifiers
+import HealthKit
 
 struct Move: Codable, Identifiable {
     let id: Int
@@ -13,6 +14,7 @@ struct Entry: Identifiable, Codable {
     var when = Date()
     let movement: Int
     var sets: [Lift] = [Lift(),Lift(),Lift()]
+    var source: String? = nil
 }
 struct Lift: Identifiable, Codable {
     var id = UUID()
@@ -25,6 +27,7 @@ struct Reading: Identifiable, Codable {
     var weight: Double = 0
     var muscle: Double = 0
     var fat: Double = 0
+    var source: String? = nil
 }
 struct Archive: Codable {
     var entries: [Entry] = []
@@ -74,12 +77,16 @@ let teal = Color(red: 0.03, green: 0.39, blue: 0.36)
 }
 @main struct AddaApp: App {
     @StateObject var store = Store()
+    @State var tab = ProcessInfo.processInfo.arguments.contains("-tab-records") ? 1
+        : ProcessInfo.processInfo.arguments.contains("-tab-measurements") ? 2
+        : ProcessInfo.processInfo.arguments.contains("-tab-sync") ? 3 : 0
     var body: some Scene {
         WindowGroup {
-            TabView {
-                LibraryScreen().tabItem { Label("التمارين",systemImage:"dumbbell.fill") }
-                Records().tabItem { Label("السجل",systemImage:"chart.bar.fill") }
-                Measurements().tabItem { Label("القياسات",systemImage:"ruler") }
+            TabView(selection:$tab) {
+                LibraryScreen().tabItem { Label("التمارين",systemImage:"dumbbell.fill") }.tag(0)
+                Records().tabItem { Label("السجل",systemImage:"chart.bar.fill") }.tag(1)
+                Measurements().tabItem { Label("القياسات",systemImage:"ruler") }.tag(2)
+                SyncScreen().tabItem { Label("الربط",systemImage:"arrow.triangle.2.circlepath") }.tag(3)
             }
             .tint(teal).environmentObject(store)
             .environment(\.layoutDirection,.rightToLeft)
@@ -279,6 +286,225 @@ struct Measurements:View {
                     }
                 }
             }.navigationTitle("قياسات الجسم")
+        }
+    }
+}
+
+// MARK: - Lyfta + InBody (HealthKit) integration
+
+struct FlexDouble: Codable {
+    var value: Double
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if let d = try? c.decode(Double.self) { value = d }
+        else if let s = try? c.decode(String.self) { value = Double(s) ?? 0 }
+        else { value = 0 }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer(); try c.encode(value)
+    }
+}
+struct LyftaResponse: Codable {
+    var total_pages: Int?
+    var workouts: [LyftaWorkout]
+}
+struct LyftaWorkout: Codable {
+    var id: FlexDouble
+    var workout_perform_date: String
+    var exercises: [LyftaExercise]
+}
+struct LyftaExercise: Codable {
+    var excercise_name: String?
+    var exercise_name: String?
+    var sets: [LyftaSet]
+    var name: String { excercise_name ?? exercise_name ?? "" }
+}
+struct LyftaSet: Codable {
+    var weight: FlexDouble?
+    var reps: FlexDouble?
+    var is_completed: Bool?
+}
+
+func normalized(_ s: String) -> String {
+    s.lowercased()
+        .replacingOccurrences(of: "°", with: "")
+        .components(separatedBy: CharacterSet.alphanumerics.inverted)
+        .filter { !$0.isEmpty }.joined(separator: " ")
+}
+
+// Common Lyfta naming variants -> move id (first occurrence)
+let lyftaAliases: [String:Int] = [
+    "cable incline bench press":0, "incline cable bench press":0, "incline cable press":0,
+    "seated cable chest press":1, "cable chest press":1, "seated cable press":1,
+    "high to low cable fly":2, "cable fly":2, "cable crossover":2, "high cable fly":2,
+    "single arm rope pushdown":3, "rope pushdown":3, "cable pushdown":3, "triceps pushdown":3, "single arm cable pushdown":3,
+    "overhead rope extension":4, "cable overhead triceps extension":4, "overhead cable extension":4,
+    "wide grip lat pulldown":5, "lat pulldown":5, "cable lat pulldown":5,
+    "cable shrug":6, "shrug":6,
+    "seated one arm row":7, "one arm cable row":7, "single arm cable row":7, "seated cable row":7,
+    "single arm cable curl":8, "one arm cable curl":8, "cable curl":8,
+    "one arm hammer curl":9, "hammer curl":9, "rope hammer curl":9, "cable hammer curl":9,
+    "leg press 45":10, "leg press":10,
+    "smith squat":11, "smith machine squat":11,
+    "lying leg curl":12, "leg curl":12,
+    "hip abduction":13, "cable hip abduction":13,
+    "hip adduction":14, "cable hip adduction":14,
+    "seated calf raise":15, "calf raise":15,
+    "twisting crunch":16, "crunch":16, "bicycle crunch":16,
+    "cable shoulder press":17, "shoulder press":17,
+    "cable lateral raise":18, "lateral raise":18,
+    "cable rear delt fly":19, "rear delt fly":19, "reverse fly":19,
+    "cable wrist curl":21, "wrist curl":21
+]
+
+@MainActor final class Syncer: ObservableObject {
+    @Published var status = ""
+    @Published var busy = false
+    @Published var lyftaKey: String {
+        didSet { UserDefaults.standard.set(lyftaKey, forKey: "lyftaKey") }
+    }
+    init() { lyftaKey = UserDefaults.standard.string(forKey: "lyftaKey") ?? "" }
+
+    func matchMove(_ name: String, moves: [Move]) -> Int? {
+        let n = normalized(name)
+        if let id = lyftaAliases[n] { return id }
+        if let m = moves.first(where: { normalized($0.en) == n }) { return m.id }
+        // token overlap fallback, require strong match
+        let tokens = Set(n.split(separator: " ").map(String.init))
+        var best: (Int, Double)? = nil
+        for m in moves {
+            let mt = Set(normalized(m.en).split(separator: " ").map(String.init))
+            guard !mt.isEmpty else { continue }
+            let score = Double(tokens.intersection(mt).count) / Double(max(tokens.count, mt.count))
+            if score >= 0.75, best == nil || score > best!.1 { best = (m.id, score) }
+        }
+        return best?.0
+    }
+
+    func syncLyfta(store: Store) async {
+        let key = lyftaKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { status = "الصق مفتاح Lyfta أولًا من my.lyfta.app/community/api"; return }
+        busy = true; defer { busy = false }
+        let fmt = ISO8601DateFormatter(); fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let fmt2 = ISO8601DateFormatter()
+        var next = store.data
+        var added = 0, skipped = 0, unmatched = Set<String>()
+        do {
+            var page = 1, totalPages = 1
+            repeat {
+                var req = URLRequest(url: URL(string: "https://my.lyfta.app/api/v1/workouts?limit=100&page=\(page)")!)
+                req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                    status = "فشل الاتصال بـ Lyfta (رمز \((resp as? HTTPURLResponse)?.statusCode ?? 0)). تأكد من المفتاح."
+                    return
+                }
+                let decoded = try JSONDecoder().decode(LyftaResponse.self, from: data)
+                totalPages = decoded.total_pages ?? 1
+                for w in decoded.workouts {
+                    let date = fmt.date(from: w.workout_perform_date) ?? fmt2.date(from: w.workout_perform_date) ?? Date()
+                    for ex in w.exercises {
+                        guard let moveId = matchMove(ex.name, moves: store.moves) else {
+                            if !ex.name.isEmpty { unmatched.insert(ex.name) }; continue
+                        }
+                        let lifts = ex.sets.filter { ($0.is_completed ?? true) && ($0.reps?.value ?? 0) > 0 }
+                            .map { Lift(kg: $0.weight?.value ?? 0, reps: Int($0.reps?.value ?? 0)) }
+                        guard !lifts.isEmpty else { continue }
+                        let src = "lyfta-\(Int(w.id.value))-\(moveId)"
+                        if next.entries.contains(where: { $0.source == src }) { skipped += 1; continue }
+                        next.entries.append(Entry(when: date, movement: moveId, sets: lifts, source: src))
+                        added += 1
+                    }
+                }
+                page += 1
+            } while page <= totalPages && page <= 20
+            if added > 0 { _ = store.save(next) }
+            status = "تمت مزامنة Lyfta: أُضيفت \(added) جلسة، وتخطّينا \(skipped) مكررة."
+                + (unmatched.isEmpty ? "" : " تمارين غير مطابقة: \(unmatched.sorted().joined(separator: "، "))")
+        } catch {
+            status = "تعذرت مزامنة Lyfta: \(error.localizedDescription)"
+        }
+    }
+
+    func syncHealth(store: Store) async {
+        busy = true; defer { busy = false }
+        guard HKHealthStore.isHealthDataAvailable() else {
+            status = "بيانات صحتي غير متاحة على هذا الجهاز."
+            return
+        }
+        let health = HKHealthStore()
+        let types: [HKQuantityTypeIdentifier] = [.bodyMass, .bodyFatPercentage, .leanBodyMass]
+        let readTypes = Set(types.compactMap { HKObjectType.quantityType(forIdentifier: $0) })
+        do {
+            try await health.requestAuthorization(toShare: [], read: readTypes)
+        } catch {
+            status = "تعذر الوصول لصحتي. إذا وقّعت التطبيق بطريقتك الخاصة قد تكون صلاحية HealthKit محذوفة من التوقيع؛ فعّل مزامنة InBody مع صحتي وجرّب، أو أدخل القياسات يدويًا. (\(error.localizedDescription))"
+            return
+        }
+        func samples(_ id: HKQuantityTypeIdentifier) async -> [HKQuantitySample] {
+            guard let type = HKObjectType.quantityType(forIdentifier: id) else { return [] }
+            return await withCheckedContinuation { cont in
+                let q = HKSampleQuery(sampleType: type, predicate: nil, limit: HKObjectQueryNoLimit,
+                                      sortDescriptors: [NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: true)]) { _, result, _ in
+                    cont.resume(returning: (result as? [HKQuantitySample]) ?? [])
+                }
+                health.execute(q)
+            }
+        }
+        let weights = await samples(.bodyMass)
+        let fats = await samples(.bodyFatPercentage)
+        let leans = await samples(.leanBodyMass)
+        guard !weights.isEmpty else {
+            status = "ما لقينا قياسات وزن في صحتي. فعّل مزامنة InBody مع تطبيق صحتي من إعدادات InBody، واسمح لعَدّة بالقراءة."
+            return
+        }
+        var next = store.data
+        var added = 0
+        for w in weights {
+            let src = "health-\(w.uuid.uuidString)"
+            if next.readings.contains(where: { $0.source == src }) { continue }
+            let kg = w.quantity.doubleValue(for: .gramUnit(with: .kilo))
+            func nearest(_ list: [HKQuantitySample]) -> HKQuantitySample? {
+                list.min(by: { abs($0.startDate.timeIntervalSince(w.startDate)) < abs($1.startDate.timeIntervalSince(w.startDate)) })
+                    .flatMap { abs($0.startDate.timeIntervalSince(w.startDate)) < 86400 ? $0 : nil }
+            }
+            let fat = nearest(fats).map { $0.quantity.doubleValue(for: .percent()) * 100 } ?? 0
+            let lean = nearest(leans).map { $0.quantity.doubleValue(for: .gramUnit(with: .kilo)) } ?? 0
+            next.readings.append(Reading(when: w.startDate, weight: kg, muscle: lean, fat: fat, source: src))
+            added += 1
+        }
+        if added > 0 { _ = store.save(next) }
+        status = "تم استيراد قياسات InBody من صحتي: أُضيف \(added) قياس جديد (العضلات = الكتلة الخالية من الدهون)."
+    }
+}
+
+struct SyncScreen: View {
+    @EnvironmentObject var store: Store
+    @StateObject var syncer = Syncer()
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Lyfta") {
+                    Text("أنشئ مفتاح API من my.lyfta.app/community/api والصقه هنا مرة وحدة، وبعدها المزامنة تجيب جلساتك تلقائيًا.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    SecureField("مفتاح Lyfta API", text: $syncer.lyftaKey)
+                        .autocorrectionDisabled().textInputAutocapitalization(.never)
+                    Button("مزامنة جلسات Lyfta") {
+                        Task { await syncer.syncLyfta(store: store) }
+                    }.disabled(syncer.busy)
+                }
+                Section("InBody عبر صحتي") {
+                    Text("فعّل مزامنة InBody مع تطبيق صحتي، ثم اضغط الزر لاستيراد الوزن والدهون والكتلة الخالية من الدهون.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Button("استيراد قياسات InBody من صحتي") {
+                        Task { await syncer.syncHealth(store: store) }
+                    }.disabled(syncer.busy)
+                }
+                if syncer.busy { ProgressView("جارٍ المزامنة…") }
+                if !syncer.status.isEmpty {
+                    Section("النتيجة") { Text(syncer.status).font(.footnote) }
+                }
+            }.navigationTitle("الربط والمزامنة")
         }
     }
 }

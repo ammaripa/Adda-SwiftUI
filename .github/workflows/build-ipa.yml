@@ -17,18 +17,47 @@ jobs:
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" build
+          /usr/libexec/PlistBuddy -c "Print :UILaunchScreen" build/Build/Products/Release-iphoneos/App.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :NSHealthShareUsageDescription" build/Build/Products/Release-iphoneos/App.app/Info.plist
       - name: Package IPA
         run: |
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/App.app Payload/
           zip -r App.ipa Payload
+      - name: Simulator screenshot test
+        run: |
+          xcodebuild -project App.xcodeproj -scheme App \
+            -configuration Debug -sdk iphonesimulator \
+            -derivedDataPath simbuild \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" build
+          DEVICE=$(xcrun simctl list devices available | grep -E "iPhone 1[6-9]" | head -1 | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
+          echo "Device: $DEVICE"
+          xcrun simctl boot "$DEVICE" || true
+          xcrun simctl bootstatus "$DEVICE" -b
+          xcrun simctl install "$DEVICE" simbuild/Build/Products/Debug-iphonesimulator/App.app
+          for tab in exercises records measurements sync; do
+            xcrun simctl terminate "$DEVICE" org.addafit.mobile || true
+            if [ "$tab" = "exercises" ]; then
+              xcrun simctl launch "$DEVICE" org.addafit.mobile
+            else
+              xcrun simctl launch "$DEVICE" org.addafit.mobile "-tab-$tab"
+            fi
+            sleep 4
+            xcrun simctl io "$DEVICE" screenshot "screenshot-$tab.png"
+          done
+          ls -lh screenshot-*.png
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: App-ipa
-          path: App.ipa
+          name: App-ipa-and-screenshots
+          path: |
+            App.ipa
+            screenshot-*.png
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
-          files: App.ipa
+          files: |
+            App.ipa
+            screenshot-*.png
