@@ -42,7 +42,7 @@ let teal = Color(red: 0.03, green: 0.39, blue: 0.36)
         moves = (try? JSONDecoder().decode([Move].self,from: Data(contentsOf:folder.appendingPathComponent("moves.json")))) ?? []
         if FileManager.default.fileExists(atPath:url.path) {
             do { data = try JSONDecoder().decode(Archive.self, from: Data(contentsOf:url)) }
-            catch { error = true }
+            catch { self.error = true }
         }
     }
     @discardableResult func save(_ next:Archive) -> Bool {
